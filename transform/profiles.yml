@@ -1,0 +1,13 @@
+job_hunting:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: postgres
+      port: 5432
+      user: "{{ env_var('POSTGRES_USER', 'jobpipeline') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD', 'jobpipeline') }}"
+      dbname: "{{ env_var('POSTGRES_DB', 'job_hunting') }}"
+      schema: public
+      threads: 1
+      connect_timeout: 10

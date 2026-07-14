@@ -1,0 +1,64 @@
+# ── Environment ───────────────────────────────────────────────────
+.env
+.env.local
+
+# ── Python ────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# ── Testing ───────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.ruff_cache/
+
+# ── dbt ───────────────────────────────────────────────────────────
+transform/target/
+transform/logs/
+transform/dbt_packages/
+dbt_project/target/
+dbt_project/dbt_packages/
+dbt_project/logs/
+# profiles.yml holds DB credentials — configure via env vars instead
+transform/.user.yml
+
+# ── Airflow ───────────────────────────────────────────────────────
+airflow/logs/
+airflow/plugins/
+airflow.cfg
+airflow.db
+standalone_admin_password.txt
+
+# ── Playwright ────────────────────────────────────────────────────
+playwright-report/
+test-results/
+
+# ── IDEs ──────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# ── Data / Logs ───────────────────────────────────────────────────
+data/
+*.log
+*.csv
+*.parquet
+
+# ── Tools / Temp ──────────────────────────────────────────────────
+tools/snapshots/
+
+# ── Secrets ───────────────────────────────────────────────────────
+*.pem
+*.key
+credentials.json
+service_account.json

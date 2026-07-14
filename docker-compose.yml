@@ -1,0 +1,40 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: job_pipeline_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-jobpipeline}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jobpipeline}
+      POSTGRES_DB: ${POSTGRES_DB:-job_hunting}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./storage/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-jobpipeline} -d ${POSTGRES_DB:-job_hunting}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  dbt:
+    build:
+      context: ./transform
+      dockerfile: Dockerfile
+    container_name: job_pipeline_dbt
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file: .env
+    volumes:
+      - ./transform:/dbt
+    profiles:
+      - dbt
+    # Default command — override with: docker compose run dbt dbt test
+    command: ["run", "--profiles-dir", "/dbt", "--project-dir", "/dbt"]
+
+volumes:
+  postgres_data:

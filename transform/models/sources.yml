@@ -1,0 +1,22 @@
+version: 2
+
+sources:
+  - name: public
+    database: job_hunting
+    schema: public
+    tables:
+      - name: bronze_jobs
+        description: Raw job listings scraped from various sources
+        columns:
+          - name: id
+            description: Primary key
+          - name: source
+            description: Scraper source identifier (e.g. topdev)
+          - name: source_id
+            description: Job ID from the source site
+          - name: job_url
+            description: Direct link to the job listing
+          - name: raw_data
+            description: Full raw JSONB payload from scraper
+          - name: scraped_at
+            description: When this row was inserted

@@ -1,0 +1,27 @@
+version: 2
+
+models:
+  - name: silver_jobs
+    description: >
+      Parsed and deduplicated job listings from bronze layer.
+      One row per unique (source, source_id), most recent scrape wins.
+    columns:
+      - name: job_hash
+        description: MD5 of source|source_id — stable dedup key
+        tests:
+          - unique
+          - not_null
+      - name: title
+        tests:
+          - not_null
+      - name: source
+        tests:
+          - not_null
+          - accepted_values:
+              values: ["topdev", "itviec", "vietnamworks"]
+      - name: source_id
+        tests:
+          - not_null
+      - name: scraped_date
+        tests:
+          - not_null

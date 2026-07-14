@@ -1,0 +1,38 @@
+version: 2
+
+models:
+  - name: gold_top_skills
+    description: Top IT skills demanded, ranked by frequency. Filters is_it_job = true.
+    columns:
+      - name: skill
+        tests: [not_null, unique]
+      - name: job_count
+        tests: [not_null]
+
+  - name: gold_jobs_by_level
+    description: Distribution of IT job postings by seniority level. Filters is_it_job = true.
+    columns:
+      - name: level
+        tests:
+          - not_null
+          - unique
+          - accepted_values:
+              values: ['Senior', 'Middle', 'Junior', 'Lead', 'Manager', 'Unknown', 'All Levels']
+      - name: job_count
+        tests: [not_null]
+
+  - name: gold_hiring_trend
+    description: Daily IT job count per source. Filters is_it_job = true.
+    columns:
+      - name: scraped_date
+        tests: [not_null]
+      - name: jobs_scraped
+        tests: [not_null]
+
+  - name: gold_company_hiring
+    description: Companies ranked by open IT positions. Filters is_it_job = true.
+    columns:
+      - name: company
+        tests: [not_null, unique]
+      - name: open_positions
+        tests: [not_null]
