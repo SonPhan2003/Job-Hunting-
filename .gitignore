@@ -36,6 +36,10 @@ airflow/plugins/
 airflow.cfg
 airflow.db
 standalone_admin_password.txt
+logs/
+
+# ── Scraper state ─────────────────────────────────────────────────
+scraper/.topdev_checkpoint
 
 # ── Playwright ────────────────────────────────────────────────────
 playwright-report/
