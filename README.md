@@ -1,213 +1,221 @@
 # Job Hunting Data Pipeline
 
-A Data Engineering portfolio project — and a real job search tool — that scrapes Vietnamese IT job sites daily, stores raw data in PostgreSQL, transforms it with dbt, and serves an analytics dashboard in Streamlit.
+A Data Engineering portfolio project — and a real job search tool — that scrapes Vietnamese IT job sites daily, transforms raw data with dbt, and delivers matching jobs to Telegram. Runs fully automated on Airflow.
+
+**Current data:** 539 jobs · 123 companies · 196 IT roles · sources: TopDev, ITviec, VietnamWorks · scraped 2026-07-03 → present
 
 ## Architecture
 
-```
-TopDev (Next.js RSC)          ITviec / VietnamWorks
-     │                         (external data service, consumed via API)
-     │ HTTP + regex             │
-     ▼                          ▼
-┌──────────────┐    ┌──────────────────────┐
-│ topdev.py    │    │ itviec.py            │
-│ RSC parser   │    │ API consumer         │
-│ + tenacity   │    │ + domain routing     │
-└──────┬───────┘    └──────────┬───────────┘
-       │                       │
-       └───────────┬───────────┘
-                   │ raw JSON rows
-                   ▼
-┌─────────────────────────────────────────────────────────────┐
-│                        PostgreSQL                            │
-│                                                             │
-│  bronze_jobs      raw JSONB, append-only, dedup per day     │
-│       │                                                     │
-│       ▼  dbt run                                            │
-│  silver_jobs      parsed + normalised + is_it_job filter    │
-│                   level inferred from title when absent     │
-│                   level_source: 'field' | 'inferred_from_title' | 'unknown'
-│       │                                                     │
-│       ▼  dbt run                                            │
-│  gold_top_skills        top IT skills by frequency          │
-│  gold_jobs_by_level     Senior/Middle/Junior/Lead/Manager   │
-│  gold_hiring_trend      daily job count per source          │
-│  gold_company_hiring    companies ranked by open positions  │
-│                                                             │
-│  job_applications  user-tracked status (managed by app)     │
-└────────────────────────────┬────────────────────────────────┘
-                             │
-                             ▼
-                ┌────────────────────────┐
-                │  Streamlit Dashboard   │
-                │  dashboard/app.py      │
-                │  localhost:8501        │
-                └────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph sources[" "]
+        TD[TopDev<br/>Next.js RSC]
+        API[ITviec / VietnamWorks<br/>external API service]
+    end
+
+    subgraph airflow["Airflow DAG · 0 8,14,20 UTC"]
+        direction LR
+        ST[scrape_topdev] --> DD[dbt_deps]
+        SI[scrape_itviec] --> DD
+        DD --> DR[dbt_run] --> DT[dbt_test] --> TN[telegram_notify]
+    end
+
+    subgraph pg["PostgreSQL"]
+        direction TB
+        B[(bronze_jobs<br/>raw JSONB)]
+        S[(silver_jobs<br/>parsed · is_it_job · level)]
+        G[(4 gold tables)]
+        APP[(job_applications<br/>notification_log)]
+        B -->|dbt| S -->|dbt| G
+    end
+
+    TD --> ST
+    API --> SI
+    ST --> B
+    SI --> B
+    TN --> TG[Telegram digest]
+    G --> SL[Streamlit dashboard]
+    S --> SL
+    APP --- SL
+
+    style airflow fill:none
+    style pg fill:none
+    style sources fill:none
 ```
 
-**ITviec & VietnamWorks note:** These sources are consumed via a private API service, not scraped directly. The pipeline calls the API endpoint configured in `.env` (`JOBS_API_URL`). Jobs are routed to the correct `source` value (`itviec` or `vietnamworks`) by inspecting the `jobUrl` domain.
+![Airflow DAG — 6/6 tasks green](docs/images/airflow-dag.png)
+
+
+**ITviec & VietnamWorks:** consumed via a private API service, not scraped directly. `scrape_itviec` exits non-zero if the API is unreachable — fail fast, no silent green in Airflow.
 
 ## Tech Stack
 
-| Layer      | Technology                              |
-|------------|-----------------------------------------|
-| Scraping   | Python · requests · tenacity            |
-| Storage    | PostgreSQL 17 · SQLAlchemy ORM          |
-| Transform  | dbt-core · dbt-postgres                 |
-| Dashboard  | Streamlit · Plotly                      |
-| Infra      | Docker · Docker Compose                 |
-| Testing    | pytest (scraper unit tests) · dbt tests |
-
-## Project Structure
-
-```
-job-hunting-data-pipeline/
-├── scraper/
-│   ├── base.py          # Abstract scraper base class
-│   ├── topdev.py        # TopDev RSC parser + scraper
-│   └── itviec.py        # ITviec/VietnamWorks API consumer
-├── storage/
-│   ├── models.py        # SQLAlchemy ORM (bronze_jobs, job_applications)
-│   ├── postgres.py      # DB connection + upsert helpers
-│   └── init.sql         # Bootstrap schema (runs once on first container start)
-├── transform/           # dbt project
-│   ├── models/
-│   │   ├── sources.yml
-│   │   ├── silver/      # silver_jobs — parse, normalise, is_it_job, dedup
-│   │   └── gold/        # 4 gold aggregation tables + schema tests
-│   ├── macros/
-│   │   └── job_classification.sql   # is_it_job() two-tier whitelist/blacklist macro
-│   ├── tests/           # dbt singular tests
-│   ├── dbt_project.yml
-│   ├── profiles.yml
-│   └── Dockerfile
-├── dashboard/
-│   └── app.py           # Streamlit dashboard + job application tracker
-├── tests/
-│   └── test_topdev_parser.py   # pytest unit tests for TopDev RSC parser
-├── tools/
-│   └── itviec_id_stability.py  # API ID stability checker utility
-├── docker-compose.yml
-├── requirements.txt
-├── .env.example
-└── .gitignore
-```
-
-## Key Technical Highlights
-
-### TopDev RSC Parsing
-TopDev is built on Next.js — pages are server-rendered and embed job data as RSC (React Server Component) payloads in `self.__next_f.push(...)` calls. The scraper parses these directly with regex + JSON, with no headless browser required. Invalid JSON chunks are skipped with structured `loguru` warnings.
-
-### is_it_job Classification
-A dbt macro (`is_it_job()`) classifies each job as IT or non-IT using a two-tier keyword system applied to the job title:
-
-- **Tier 1 (whitelist, cannot be overridden):** technical, architect, developer, engineer, devops, lập trình, kỹ sư phần mềm, an toàn thông tin, ...
-- **Tier 2 (general IT keywords, blocked by blacklist):** data, tester, qa, backend, frontend, mobile, cloud, security, analyst, ...
-- **Blacklist:** ngân hàng, tài chính, kế toán, tiếng hàn/nhật, sales, marketing, ...
-
-This filters out non-IT roles (finance, HR, language jobs) that share keywords with IT titles, while preserving edge cases like `Technical Leader (Japanese N4+)` — Tier 1 `technical` wins over blacklist `japanese`.
-
-### Level Normalisation
-`silver_jobs` normalises the `level` field from raw data, with a fallback inference from job title when the field is absent (common for ITviec/VietnamWorks jobs). A `level_source` column (`field` / `inferred_from_title` / `unknown`) records confidence for downstream use.
-
-### Data Quality
-20 dbt tests across all layers: `not_null`, `unique`, `accepted_values` on key columns, plus a singular test enforcing `(scraped_date, source)` uniqueness in `gold_hiring_trend`.
-
-27 pytest unit tests covering the TopDev RSC parser (happy path + error handling), including a recursion depth guard test for circular `$ref` chains.
+| Layer         | Technology                                      |
+|---------------|-------------------------------------------------|
+| Scraping      | Python · requests · tenacity                    |
+| Storage       | PostgreSQL 17 · SQLAlchemy ORM                  |
+| Transform     | dbt-core 1.8 · dbt-postgres · dbt-utils 1.2.0  |
+| Orchestration | Apache Airflow 2.9.1 (LocalExecutor)            |
+| Notification  | Telegram Bot API                                |
+| Dashboard     | Streamlit · Plotly                              |
+| Infra         | Docker · Docker Compose                         |
+| Testing       | pytest · dbt data tests                         |
 
 ## Quick Start
 
 ### Prerequisites
 - Docker Desktop
 - Python 3.11+
+- *(Optional)* External jobs API service for ITviec/VietnamWorks data. Without it, `scrape_itviec` will intentionally fail — TopDev runs independently.
 
-### 1. Configure environment
+### Option A — Full stack with Airflow (recommended)
 
 ```bash
 cp .env.example .env
-# Edit .env — never commit it
+# Fill in: POSTGRES_PASSWORD, AIRFLOW_FERNET_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+
+docker compose up -d
 ```
 
-### 2. Start PostgreSQL
+Open [http://localhost:8080](http://localhost:8080), enable the `job_hunting_pipeline` DAG, and trigger a run. The DAG scrapes, transforms, tests, and notifies in sequence — 6 tasks visible in the Graph view.
+
+### Option B — Manual, step by step
 
 ```bash
+# 1. Start PostgreSQL
 docker compose up postgres -d
-```
 
-### 3. Set up Python environment
-
-```bash
+# 2. Python environment
 python -m venv .venv
-
-# Windows
-.venv\Scripts\activate
-
-# macOS / Linux
-source .venv/bin/activate
-
+.venv\Scripts\activate      # Windows
 pip install -r requirements.txt
-```
 
-### 4. Run scrapers
+# 3. Scrape
+python -m scraper.topdev    # public, no API dependency
 
-```bash
-# TopDev (public site)
-python -m scraper.topdev
+# 4. Transform (requires dbt + postgres adapter)
+cd transform
+dbt deps --profiles-dir .
+dbt build --profiles-dir . --target-path /tmp/dbt_target
 
-# ITviec + VietnamWorks (requires external jobs API service running)
-python -m scraper.itviec
-```
-
-Both scripts are safe to re-run — they deduplicate by `(source, source_id, scraped_date)`.
-
-### 5. Run dbt transforms
-
-```bash
-docker compose --profile dbt run --rm dbt run
-```
-
-Rebuilds `silver_jobs` and all 4 gold tables.
-
-### 6. Run dbt tests
-
-```bash
-docker compose --profile dbt run --rm dbt test
-```
-
-### 7. Launch dashboard
-
-```bash
+# 5. Dashboard
 streamlit run dashboard/app.py
 ```
 
-Open [http://localhost:8501](http://localhost:8501).
+## Screenshots
+
+### Streamlit Dashboard
+![Charts](docs/images/streamlit-dashboard-charts.png)
+*Sidebar filters + 4 Gold-backed charts. Top skills reflect real market composition — banking domain skills rank high because a single bank posts 42 of the 196 IT roles.*
+
+![Detail table](docs/images/streamlit-dashboard-table.png)
+*Detail table with per-row application status tracking.*
+
+### Telegram Digest
+![Telegram job alert](docs/images/telegram-digest.png)
+*The bot always sends — even when there are no matches — so a silent pipeline is distinguishable from a healthy one with nothing to report.*
+
+## Project Structure
+
+```
+Job-Hunting/
+├── scraper/
+│   ├── base.py                   # BaseScraper: retry, delay, UTF-8 decode
+│   ├── topdev.py                 # Next.js RSC parser + checkpoint resume
+│   └── itviec.py                 # ITviec/VietnamWorks API consumer
+├── storage/
+│   ├── models.py                 # SQLAlchemy ORM (bronze_jobs, job_applications)
+│   ├── postgres.py               # DB connection + upsert helpers
+│   ├── init.sql                  # Bootstrap schema + ALTER ROLE client_encoding
+│   └── init_airflow_db.sql       # Creates airflow_meta database
+├── transform/                    # dbt project
+│   ├── models/
+│   │   ├── sources.yml
+│   │   ├── silver/               # silver_jobs: parse, normalise, is_it_job, dedup
+│   │   └── gold/                 # 4 gold aggregation tables + schema tests
+│   ├── macros/
+│   │   └── job_classification.sql   # is_it_job() two-tier whitelist/blacklist
+│   ├── packages.yml              # dbt-utils 1.2.0
+│   ├── dbt_project.yml
+│   └── profiles.yml
+├── dags/
+│   └── job_hunting_pipeline.py   # Airflow DAG: 6 tasks, 0 8,14,20 UTC
+├── notifier/
+│   ├── telegram_bot.py           # Query silver_jobs → send Telegram digest
+│   └── config.py                 # MATCH_KEYWORDS (EN+VI) · MATCH_LEVEL
+├── dashboard/
+│   └── app.py                    # Streamlit dashboard + job application tracker
+├── tests/
+│   ├── test_topdev_parser.py     # 27 pytest tests: RSC parser + $ref resolution
+│   └── test_scraper_encoding.py  # 3 pytest tests: UTF-8 fix + mutation test
+├── tools/
+│   └── itviec_id_stability.py
+├── docs/
+│   └── images/                   # Screenshots for README
+├── Dockerfile.airflow            # Airflow image with isolated /opt/venv-pipeline
+├── docker-compose.yml
+├── requirements.txt
+├── requirements-airflow.txt
+├── PROGRESS.md                   # Architecture decisions + known technical debts
+├── .env.example
+└── .gitignore
+```
 
 ## Bronze → Silver → Gold
 
-| Layer  | Table(s)                                                                                              | Managed by    |
-|--------|-------------------------------------------------------------------------------------------------------|---------------|
-| Bronze | `bronze_jobs`                                                                                         | SQLAlchemy    |
-| Silver | `silver_jobs`                                                                                         | dbt           |
-| Gold   | `gold_top_skills` · `gold_jobs_by_level` · `gold_hiring_trend` · `gold_company_hiring`               | dbt           |
-| App    | `job_applications`                                                                                    | SQLAlchemy    |
+| Layer  | Table(s)                                                                                        | Managed by  |
+|--------|-------------------------------------------------------------------------------------------------|-------------|
+| Bronze | `bronze_jobs`                                                                                   | SQLAlchemy  |
+| Silver | `silver_jobs`                                                                                   | dbt         |
+| Gold   | `gold_top_skills` · `gold_jobs_by_level` · `gold_hiring_trend` · `gold_company_hiring`         | dbt         |
+| App    | `job_applications` · `notification_log`                                                         | SQLAlchemy  |
 
-`job_applications` is intentionally outside dbt — it stores user-tracked application status and must never be overwritten by a `dbt run`.
+`job_applications` is intentionally outside dbt — it stores user-tracked application status and must never be overwritten by `dbt run`. `notification_log` deduplicates Telegram alerts across DAG retries.
+
+`gold_jobs_by_level` buckets: Senior · Middle · Junior · Fresher · Intern · Lead · Manager · All Levels · Unknown.
+
+## Key Technical Highlights
+
+### TopDev RSC Parsing
+TopDev is built on Next.js — pages embed job data as RSC (React Server Component) payloads. The scraper parses these directly with regex + JSON, no headless browser required. The `/jobs/search` endpoint returns `Content-Type: text/x-component` with no charset declaration; RFC 2616 causes `requests` to default to ISO-8859-1, corrupting Vietnamese diacritics. `BaseScraper._get()` sets `resp.encoding = "utf-8"` before returning, covering all scrapers. This fix is verified by a mutation test: commenting the line causes `test_base_get_forces_utf8` to fail.
+
+### is_it_job Classification
+A dbt macro classifies jobs as IT or non-IT via a two-tier keyword system applied to the title:
+
+- **Tier 1 (whitelist, cannot be overridden):** technical, architect, developer, engineer, devops, lập trình, kỹ sư phần mềm, ...
+- **Tier 2 (general IT, blocked by blacklist):** data, tester, qa, backend, frontend, cloud, analyst, ...
+- **Blacklist:** ngân hàng, tài chính, kế toán, sales, marketing, ...
+
+Preserves edge cases: `Technical Leader (Japanese N4+)` — Tier 1 `technical` wins over the Japanese blacklist entry.
+
+### Level Normalisation
+`silver_jobs` normalises the `level` field from raw data, with fallback inference from job title when absent. A `level_source` column (`field` / `inferred_from_title` / `unknown`) records confidence for downstream consumers.
+
+### Data Quality
+20 dbt data tests across all layers: `not_null`, `unique`, `accepted_values` on key columns, `dbt_utils.unique_combination_of_columns` on `gold_company_hiring (company, source)`.
+
+30 pytest unit tests: 27 covering the TopDev RSC parser (happy path, error handling, circular `$ref` guard), 3 covering encoding correctness with a mutation test.
+
+## Design Decisions
+
+- **dbt owns Silver/Gold; SQLAlchemy owns Bronze and app tables.** dbt models are idempotent and safe to re-run. Tables with user state (`job_applications`, `notification_log`) are managed by the ORM and never touched by `dbt run`.
+
+- **Isolated `/opt/venv-pipeline` inside Airflow.** Airflow 2.9.1 pins SQLAlchemy < 2.0 via its constraint file, but `storage/models.py` uses `DeclarativeBase` (SA 2.0 API). A separate venv in the Airflow image installs the full project requirements without Airflow's version constraints.
+
+- **Fail fast: scrapers exit non-zero on 0 rows or unreachable API.** `scrape_itviec` re-raises the connection exception instead of returning `[]`. Both scrapers call `sys.exit(1)` when 0 jobs are ingested. Airflow retries; silent green is not an option.
+
+- **Encoding fixed at source, not patched downstream.** A previous `fix_enc()` dbt macro tried to heal mojibake in Silver — it guarded on `LIKE '%Ã%'` which is wrong (Ã is valid Vietnamese: NHÃN, MÃ, XÃ) and missed lowercase cases. The fix belongs in `BaseScraper._get()`, where `resp.encoding` is set before `resp.text` is ever read.
 
 ## Data Sources
 
-| Source        | Method              | Notes                                                  |
-|---------------|---------------------|--------------------------------------------------------|
-| TopDev        | HTTP + RSC parsing  | No headless browser; parses Next.js server payload     |
-| ITviec        | External API        | Via `JOBS_API_URL` in `.env`                           |
-| VietnamWorks  | External API        | Same API service; routed by `jobUrl` domain            |
+| Source       | Method             | Notes                                                    |
+|--------------|--------------------|----------------------------------------------------------|
+| TopDev       | HTTP + RSC parsing | No headless browser; parses Next.js server-side payload  |
+| ITviec       | External API       | Via `JOBS_API_URL`; fails fast if service is down        |
+| VietnamWorks | External API       | Same service; routed by `jobUrl` domain                  |
 
-## Build Phases
+## Roadmap
 
-| Phase | Goal                               | Status |
-|-------|------------------------------------|--------|
-| 1     | TopDev scraper → PostgreSQL bronze | ✅     |
-| 2     | Airflow daily schedule             | ⬜     |
-| 3     | dbt Silver + Gold + tests          | ✅     |
-| 4     | Telegram Bot notifications         | ⬜     |
-| 5     | Streamlit dashboard                | ✅     |
-| 6     | Docker packaging + CI/CD           | ⬜     |
+- [ ] Fix `scraped_date` → `first_seen_at` in bot query so only genuinely new jobs trigger alerts (PROGRESS.md #7, #8, #13)
+- [ ] GitHub Actions CI: `pytest` + `dbt build` on every PR
+- [ ] `dbt docs generate` + serve for lineage graph
