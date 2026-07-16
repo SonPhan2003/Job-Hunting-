@@ -34,6 +34,9 @@ class BaseScraper(ABC):
         def _fetch():
             resp = self.session.get(url, timeout=self.timeout, **kwargs)
             resp.raise_for_status()
+            # Force UTF-8: many endpoints omit charset in Content-Type,
+            # causing requests to default to ISO-8859-1 and corrupt Vietnamese text.
+            resp.encoding = "utf-8"
             return resp
 
         time.sleep(self.delay)
