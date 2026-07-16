@@ -17,8 +17,6 @@ clean-targets:
 
 models:
   job_hunting:
-    staging:
-      +materialized: view
     silver:
       +materialized: table
     gold:

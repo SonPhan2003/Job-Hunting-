@@ -34,49 +34,51 @@ parsed as (
 
         -- Level: normalize from level field, fall back to inference from title
         case
-            -- From field
-            when lower(raw_data->>'level') like '%senior%'                    then 'Senior'
+            -- Explicit Vietnamese level values from TopDev
+            when raw_data->>'level' in ('Trưởng phòng', 'Trưởng phòng, Trưởng Nhóm') then 'Manager'
+            when raw_data->>'level' in ('Trưởng Nhóm', 'Trưởng Nhóm, Senior')         then 'Lead'
+            when lower(raw_data->>'level') like '%intern%'                     then 'Intern'
+            when lower(raw_data->>'level') like '%fresher%'                    then 'Fresher'
+            when lower(raw_data->>'level') like '%senior%'                     then 'Senior'
             when lower(raw_data->>'level') like '%middle%'
-              or lower(raw_data->>'level') like '%mid%'                       then 'Middle'
+              or lower(raw_data->>'level') like '%mid%'                        then 'Middle'
             when lower(raw_data->>'level') like '%junior%'
-              or lower(raw_data->>'level') like '%fresher%'
-              or lower(raw_data->>'level') like '%entry%'                     then 'Junior'
+              or lower(raw_data->>'level') like '%entry%'                      then 'Junior'
             when lower(raw_data->>'level') like '%lead%'
               or lower(raw_data->>'level') like '%principal%'
               or lower(raw_data->>'level') like '%principle%'
-              or lower(raw_data->>'level') like '%staff%'                     then 'Lead'
+              or lower(raw_data->>'level') like '%staff%'                      then 'Lead'
             when lower(raw_data->>'level') like '%manager%'
-              or lower(raw_data->>'level') like '%director%'
-              or lower(raw_data->>'level') like '%trưởng phòng%'
-              or lower(raw_data->>'level') like '%trưởng nhóm%'               then 'Manager'
+              or lower(raw_data->>'level') like '%director%'                   then 'Manager'
             when lower(raw_data->>'level') like '%all level%'
               or lower(raw_data->>'level') like '%any level%'
-              or lower(raw_data->>'level') like '%not specified%'              then 'All Levels'
+              or lower(raw_data->>'level') like '%not specified%'               then 'All Levels'
             when raw_data->>'level' is not null
-              and raw_data->>'level' != ''                                     then raw_data->>'level'
+              and raw_data->>'level' != ''                                      then 'Unknown'
             -- Inferred from title (level field absent/empty)
             when lower(raw_data->>'title') like '%senior%'
-              or lower(raw_data->>'title') like '%sr.%'                       then 'Senior'
+              or lower(raw_data->>'title') like '%sr.%'                        then 'Senior'
             when lower(raw_data->>'title') like '%principal%'
-              or lower(raw_data->>'title') like '%principle%'                 then 'Senior'
+              or lower(raw_data->>'title') like '%principle%'                  then 'Senior'
             when lower(raw_data->>'title') like '%middle%'
               or lower(raw_data->>'title') like '% mid %'
-              or lower(raw_data->>'title') like '%mid-%'                      then 'Middle'
+              or lower(raw_data->>'title') like '%mid-%'                       then 'Middle'
+            when lower(raw_data->>'title') like '%intern%'                     then 'Intern'
+            when lower(raw_data->>'title') like '%fresher%'                    then 'Fresher'
             when lower(raw_data->>'title') like '%junior%'
-              or lower(raw_data->>'title') like '%fresher%'
-              or lower(raw_data->>'title') like '%entry level%'               then 'Junior'
-            when lower(raw_data->>'title') like '%lead%'                      then 'Lead'
+              or lower(raw_data->>'title') like '%entry level%'                then 'Junior'
+            when lower(raw_data->>'title') like '%lead%'                       then 'Lead'
             when lower(raw_data->>'title') like '%manager%'
               or lower(raw_data->>'title') like '%director%'
               or lower(raw_data->>'title') like '%trưởng phòng%'
-              or lower(raw_data->>'title') like '%trưởng nhóm%'               then 'Manager'
+              or lower(raw_data->>'title') like '%trưởng nhóm%'                then 'Manager'
             else null
         end                                             as level,
 
         -- level_source: distinguishes reliable field vs inferred value
         case
             when (raw_data->>'level') is not null
-              and (raw_data->>'level') != ''                                   then 'field'
+              and (raw_data->>'level') != ''                                    then 'field'
             when lower(raw_data->>'title') like '%senior%'
               or lower(raw_data->>'title') like '%sr.%'
               or lower(raw_data->>'title') like '%principal%'
@@ -91,13 +93,14 @@ parsed as (
               or lower(raw_data->>'title') like '%manager%'
               or lower(raw_data->>'title') like '%director%'
               or lower(raw_data->>'title') like '%trưởng phòng%'
-              or lower(raw_data->>'title') like '%trưởng nhóm%'               then 'inferred_from_title'
+              or lower(raw_data->>'title') like '%trưởng nhóm%'                then 'inferred_from_title'
             else 'unknown'
         end                                             as level_source,
 
         -- Skills: JSONB array → Postgres text[]
         array(
-            select jsonb_array_elements_text(raw_data->'skills')
+            select s
+            from jsonb_array_elements_text(raw_data->'skills') as s
         )                                               as skills,
 
         -- Dates: raw_data stores posted_at as DD-MM-YYYY string

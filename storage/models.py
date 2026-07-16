@@ -41,6 +41,16 @@ _bronze_dedup_ddl = DDL(
 event.listen(BronzeJob.__table__, "after_create", _bronze_dedup_ddl)
 
 
+class NotificationLog(Base):
+    """Tracks which jobs have already been sent via Telegram — prevents duplicate notifications."""
+
+    __tablename__ = "notification_log"
+
+    source      = Column(String(50), nullable=False, primary_key=True)
+    source_id   = Column(String(255), nullable=False, primary_key=True)
+    notified_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+
+
 class JobApplication(Base):
     """User-tracked application status per job. Independent of dbt — never overwritten by transforms."""
 
