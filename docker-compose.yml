@@ -1,6 +1,48 @@
-version: "3.9"
+# ── Shared Airflow config ──────────────────────────────────────────────────────
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile.airflow
+  env_file: .env
+  environment:
+    # Override localhost → docker service name for containers
+    POSTGRES_HOST: postgres
+    POSTGRES_DSN: "postgresql://${POSTGRES_USER:-jobpipeline}:${POSTGRES_PASSWORD:-jobpipeline}@postgres/${POSTGRES_DB:-job_hunting}"
+    # dbt writes compiled artifacts to /tmp so UID 50000 (airflow) never
+    # needs write access to the bind-mounted transform/target/ on the host.
+    DBT_TARGET_PATH: /tmp/dbt_target
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    # Airflow metadata goes into a separate DB to avoid polluting job_hunting tables
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: >-
+      postgresql+psycopg2://${POSTGRES_USER:-jobpipeline}:${POSTGRES_PASSWORD:-jobpipeline}@postgres/airflow_meta
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    # Make project code importable inside BashOperator subprocesses
+    PYTHONPATH: /opt/airflow/project
+    # Force libpq/psycopg2 to negotiate UTF-8 with Postgres.
+    # Without this, containers without locale set default client_encoding to LATIN1,
+    # causing "no equivalent in encoding LATIN1" errors for Vietnamese text.
+    PGCLIENTENCODING: UTF8
+    LANG: C.UTF-8
+    LC_ALL: C.UTF-8
+    # ITviec/VietnamWorks API (external crawljobs stack, container-to-container port 80)
+    JOBS_API_URL: "http://crawljobs_api:80/api/Job/GetJob"
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - airflow_logs:/opt/airflow/logs
+    # Mount the full project so BashOperator can call python -m scraper.* etc.
+    - .:/opt/airflow/project
+  networks:
+    - default
+    - crawljobs_net
+  depends_on:
+    postgres:
+      condition: service_healthy
 
 services:
+  # ── PostgreSQL ────────────────────────────────────────────────────────────────
   postgres:
     image: postgres:17-alpine
     container_name: job_pipeline_postgres
@@ -13,6 +55,8 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      # 00_ prefix ensures this runs before init.sql (alphabetical order)
+      - ./storage/init_airflow_db.sql:/docker-entrypoint-initdb.d/00_airflow_db.sql:ro
       - ./storage/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-jobpipeline} -d ${POSTGRES_DB:-job_hunting}"]
@@ -20,6 +64,7 @@ services:
       timeout: 5s
       retries: 5
 
+  # ── dbt (run-once, called manually or by Airflow) ─────────────────────────────
   dbt:
     build:
       context: ./transform
@@ -33,8 +78,48 @@ services:
       - ./transform:/dbt
     profiles:
       - dbt
-    # Default command — override with: docker compose run dbt dbt test
     command: ["run", "--profiles-dir", "/dbt", "--project-dir", "/dbt"]
+
+  # ── Airflow bootstrap (runs once, then exits) ─────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: job_pipeline_airflow_init
+    restart: "no"
+    command: bash -c "airflow db migrate && airflow users create --username $${AIRFLOW_USER:-admin} --password $${AIRFLOW_PASSWORD:-admin} --firstname Admin --lastname Admin --role Admin --email admin@example.com || true"
+
+  # ── Airflow scheduler ─────────────────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: job_pipeline_airflow_scheduler
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ── Airflow webserver (UI at localhost:8080) ──────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: job_pipeline_airflow_webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
 
 volumes:
   postgres_data:
+  airflow_logs:
+
+networks:
+  default: {}
+  crawljobs_net:
+    external: true
+    name: crawljobs_crawljobs_network

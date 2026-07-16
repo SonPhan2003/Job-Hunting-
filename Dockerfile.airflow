@@ -1,0 +1,19 @@
+FROM apache/airflow:2.9.1-python3.11
+
+# ── Airflow's own Python env (SQLAlchemy 1.4.x — do not touch) ────────────────
+# Nothing extra needed here; Airflow manages its own deps via constraints.
+
+# ── Isolated pipeline venv (SQLAlchemy 2.x, dbt, scrapers) ───────────────────
+# This venv is completely separate from Airflow's Python, so version conflicts
+# between Airflow's pinned deps and the project's deps cannot occur.
+USER root
+RUN python -m venv /opt/venv-pipeline
+
+COPY requirements.txt /tmp/requirements.txt
+# Install full project requirements + dbt-postgres into the isolated venv.
+# No Airflow constraints here — free to use SQLAlchemy 2.x etc.
+RUN /opt/venv-pipeline/bin/pip install --no-cache-dir \
+    -r /tmp/requirements.txt \
+    dbt-postgres
+
+USER airflow

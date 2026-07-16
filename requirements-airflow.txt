@@ -1,0 +1,14 @@
+# Project dependencies installed into the Airflow container image.
+# Versions intentionally unpinned — Airflow 2.9.1 constraint file governs
+# exact versions to avoid conflicts (requests, tenacity, lxml, sqlalchemy etc.).
+requests
+tenacity
+psycopg2-binary==2.9.9
+# SQLAlchemy intentionally omitted — Airflow 2.9.x pins it to 1.4.x via constraints
+dbt-core==1.8.3
+dbt-postgres==1.8.2
+python-dotenv
+loguru
+beautifulsoup4
+lxml
+fake-useragent
