@@ -116,7 +116,7 @@ class ITviecScraper:
             raw_jobs = _fetch_jobs()
         except Exception as e:
             logger.error(f"[itviec] API fetch failed after retries: {e}")
-            return []
+            raise
 
         logger.info(f"[itviec] {len(raw_jobs)} jobs received from API")
 
@@ -144,6 +144,10 @@ def main():
     jobs = ITviecScraper().run()
     inserted = upsert_bronze(jobs)
     logger.info(f"[itviec] Saved {inserted}/{len(jobs)} new jobs to bronze_jobs.")
+
+    if not jobs:
+        logger.error("[itviec] 0 jobs ingested — check API connectivity")
+        sys.exit(1)
 
     if jobs:
         print("\nSample job:")

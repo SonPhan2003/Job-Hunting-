@@ -20,11 +20,12 @@ Approach:
   5. Map sang schema của bronze_jobs
 """
 
-import hashlib
 import json
+import random
 import re
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -33,7 +34,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 
 SOURCE = "topdev"
 BASE_URL = "https://topdev.vn"
-LIST_URL = f"{BASE_URL}/viec-lam-it"
+LIST_URL = f"{BASE_URL}/jobs/search"
 
 HEADERS = {
     "User-Agent": (
@@ -42,6 +43,14 @@ HEADERS = {
         "Chrome/120.0.0.0 Safari/537.36"
     ),
     "Accept-Language": "en-US,en;q=0.9",
+    # Required for Next.js RSC endpoint — returns raw RSC stream with paginated job data
+    "Accept": "text/x-component",
+    "RSC": "1",
+    "Next-Url": "/viec-lam-it",
+    "Next-Router-State-Tree": (
+        "%5B%22%22%2C%7B%22children%22%3A%5B%22(viec-lam)%22%2C%7B%22children%22%3A"
+        "%5B%22viec-lam-it%22%2C%7B%22children%22%3A%5B%22__PAGE__%22%2C%7B%7D%5D%7D%5D%7D%5D%7D%5D"
+    ),
 }
 
 
@@ -176,30 +185,53 @@ def _extract_company_map(rsc: str) -> dict[int, str]:
 def _fetch(url: str, params: dict | None = None) -> requests.Response:
     resp = requests.get(url, headers=HEADERS, params=params, timeout=30)
     resp.raise_for_status()
+    # Force UTF-8: text/x-component has no charset declaration so requests
+    # defaults to ISO-8859-1, causing Vietnamese diacritics to double-encode.
+    resp.encoding = "utf-8"
     return resp
 
 
 # ── Main scraper class ────────────────────────────────────────────
 
+_CHECKPOINT_FILE = Path(__file__).parent / ".topdev_checkpoint"
+_DELAY_MIN = 2.0
+_DELAY_MAX = 5.0
+
+
+class _BotBlocked(Exception):
+    """Raised when a response suggests we are being rate-limited or blocked."""
+
+
 class TopDevScraper:
     source = SOURCE
 
-    def __init__(self, delay: float = 2.0):
-        self.delay = delay
-
     def _fetch_page(self, page: int) -> list[dict]:
         """Fetch one list page, return list of normalised job dicts."""
-        params = {"page": page} if page > 1 else {}
-        time.sleep(self.delay)
+        delay = random.uniform(_DELAY_MIN, _DELAY_MAX)
+        logger.debug(f"[topdev] Sleeping {delay:.1f}s before page {page}")
+        time.sleep(delay)
+
         try:
-            resp = _fetch(LIST_URL, params=params)
+            resp = _fetch(LIST_URL, params={"page": page})
         except Exception as e:
             logger.warning(f"[topdev] Failed to fetch page {page}: {e}")
             return []
 
-        rsc, chunk_ok, chunk_fail = _extract_rsc_text(resp.text)
-        if not rsc:
-            logger.warning(f"[topdev] No RSC data on page {page}")
+        # Bot-block detection: unexpected status or non-RSC content
+        if resp.status_code in (429, 403):
+            raise _BotBlocked(
+                f"Nghi ngo bi chan o trang {page}: HTTP {resp.status_code}"
+            )
+        ct = resp.headers.get("content-type", "")
+        if "text/x-component" not in ct:
+            raise _BotBlocked(
+                f"Nghi ngo bi chan o trang {page}: content-type={ct!r} (expected text/x-component)"
+            )
+
+        # /jobs/search returns a raw RSC stream — use response body directly.
+        rsc = resp.text
+        if not rsc.strip():
+            logger.warning(f"[topdev] Empty RSC response on page {page}")
             return []
 
         ref_map = _build_ref_map(rsc)
@@ -220,7 +252,6 @@ class TopDevScraper:
 
         logger.info(
             f"[topdev] page={page} summary — "
-            f"chunks: {chunk_ok} ok / {chunk_fail} fail | "
             f"job extract: {job_extract_ok} ok / {job_extract_fail} fail | "
             f"normalise: {len(results)} ok / {normalise_fail} fail"
         )
@@ -305,13 +336,59 @@ class TopDevScraper:
             "raw_data":  raw_data,
         }
 
-    def run(self, max_pages: int = 1) -> list[dict]:
-        # TopDev RSC embeds the same ~26 featured jobs regardless of page number.
-        # Pagination via ?page=N returns identical data, so we fetch once.
-        logger.info("[topdev] Starting scrape")
-        jobs = self._fetch_page(page=1)
-        logger.info(f"[topdev] Done — {len(jobs)} jobs scraped.")
-        return jobs
+    @staticmethod
+    def _load_checkpoint() -> int:
+        """Return the last successfully crawled page (0 if none)."""
+        try:
+            return int(_CHECKPOINT_FILE.read_text().strip())
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _save_checkpoint(page: int) -> None:
+        _CHECKPOINT_FILE.write_text(str(page))
+
+    @staticmethod
+    def clear_checkpoint() -> None:
+        _CHECKPOINT_FILE.unlink(missing_ok=True)
+
+    def run(self, max_pages: int = 30, resume: bool = False) -> list[dict]:
+        start_page = 1
+        if resume:
+            last = self._load_checkpoint()
+            if last > 0:
+                start_page = last + 1
+                logger.info(f"[topdev] Resuming from page {start_page} (checkpoint: page {last})")
+
+        logger.info(f"[topdev] Starting scrape pages {start_page}–{max_pages}")
+        all_jobs: list[dict] = []
+        seen_ids: set[str] = set()
+
+        for page in range(start_page, max_pages + 1):
+            try:
+                page_jobs = self._fetch_page(page=page)
+            except _BotBlocked as e:
+                logger.error(f"[topdev] {e} — dung crawl ngay lap tuc")
+                break
+
+            new_jobs = [j for j in page_jobs if j["source_id"] not in seen_ids]
+            for j in new_jobs:
+                seen_ids.add(j["source_id"])
+            all_jobs.extend(new_jobs)
+            logger.info(
+                f"[topdev] page={page} — {len(new_jobs)} new jobs "
+                f"(skipped {len(page_jobs) - len(new_jobs)} dupes) | total so far: {len(all_jobs)}"
+            )
+
+            if not new_jobs:
+                logger.info(f"[topdev] No new jobs on page {page} — stopping early")
+                self.clear_checkpoint()
+                break
+
+            self._save_checkpoint(page)
+
+        logger.info(f"[topdev] Done — {len(all_jobs)} jobs scraped.")
+        return all_jobs
 
 
 # ── CLI entry point ───────────────────────────────────────────────
@@ -322,10 +399,14 @@ def main():
 
     init_db()
     scraper = TopDevScraper()
-    jobs = scraper.run(max_pages=3)
+    jobs = scraper.run()
 
     inserted = upsert_bronze(jobs)
     logger.info(f"Saved {inserted} new jobs to bronze_jobs.")
+
+    if not jobs:
+        logger.error("[topdev] 0 jobs ingested — scraper returned empty (bot-blocked or no pages?)")
+        sys.exit(1)
 
     if jobs:
         print("\nSample job:")
