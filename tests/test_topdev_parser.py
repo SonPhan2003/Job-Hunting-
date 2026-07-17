@@ -49,11 +49,11 @@ class TestExtractRscText:
         assert ok == 2
         assert fail == 0
 
-    def test_no_chunks_returns_empty(self):
-        text, ok, fail = _extract_rsc_text("<html>no rsc here</html>")
-        assert text == ""
-        assert ok == 0
-        assert fail == 0
+    def test_no_chunks_raises_on_unrecognised_format(self):
+        # Old behavior: returned ("", 0, 0). New behavior: raises — unknown format
+        # must be loud so scraper fails fast rather than ingesting 0 jobs silently.
+        with pytest.raises(RuntimeError, match="unrecognised RSC format"):
+            _extract_rsc_text("<html>no rsc here</html>")
 
     def test_invalid_json_escape_logs_warning_and_continues(self):
         # \q is not a valid JSON escape → json.loads raises JSONDecodeError
@@ -190,11 +190,11 @@ class TestExtractJobsRaw:
         assert "missing" in warn_msg
         assert "55555" in warn_msg
 
-    def test_empty_rsc_returns_empty(self):
-        jobs, ok, fail = _extract_jobs_raw("")
-        assert jobs == []
-        assert ok == 0
-        assert fail == 0
+    def test_empty_rsc_raises(self):
+        # Old behavior: returned ([], 0, 0). New behavior: raises — no jobs found
+        # must be loud so scraper fails fast rather than inserting 0 rows silently.
+        with pytest.raises(RuntimeError, match="no valid 'jobs' array"):
+            _extract_jobs_raw("")
 
 
 # ── _resolve ─────────────────────────────────────────────────────────────────
