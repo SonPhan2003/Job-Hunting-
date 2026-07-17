@@ -2,22 +2,28 @@
 TopDev scraper.
 
 TopDev dùng Next.js App Router (React Server Components streaming).
-Job data được embed trực tiếp trong HTML qua self.__next_f.push() chunks —
-không cần Playwright, dùng requests + regex để parse RSC payload.
+Job data được embed trực tiếp trong RSC stream — không cần Playwright,
+dùng requests + regex/json để parse RSC payload.
 
-RSC format:
-  self.__next_f.push([1, "<escaped_json_string>"])
+Two RSC formats observed over time:
 
-Bên trong unescaped string:
-  <hex_id>:<json_value>   ← ref definition
-  {"id":123,"company":"$7d",...}  ← job object với $ref pointers
+  legacy (pre-2026-07-16):
+    Response body contains self.__next_f.push([1, "<escaped_json_string>"]) chunks.
+    Each chunk is a JSON-escaped RSC text with hex_id:value ref definitions.
+    Job objects appear as individual ref entries:
+      1a:{"id":123,"title":"...", "slug":"..."}
+
+  raw stream (≥ 2026-07-16):
+    Response body IS the RSC stream directly (hex_id:value lines).
+    Job objects are embedded as a prop in the React element tree:
+      ["$","$L1f", null, {"jobs": [{"id":123,"title":"..."}, ...]}]
 
 Approach:
-  1. Fetch list page HTML
-  2. Extract & unescape tất cả RSC chunks
-  3. Build ref_map: {hex_id -> parsed_value}
-  4. Extract job objects, resolve $refs từ ref_map
-  5. Map sang schema của bronze_jobs
+  1. Fetch /jobs/search with RSC headers
+  2. Detect format in _extract_rsc_text → return RSC text
+  3. Build ref_map: {hex_id -> parsed_value} (used for $ref resolution)
+  4. Extract job objects via _extract_jobs_raw (handles both formats)
+  5. Resolve $refs, map → bronze_jobs schema via _normalise
 """
 
 import json
@@ -56,26 +62,46 @@ HEADERS = {
 
 # ── RSC parsing ───────────────────────────────────────────────────
 
-def _extract_rsc_text(html: str) -> tuple[str, int, int]:
-    """Extract and unescape all next_f push chunks into one string.
+# Matches the start of a raw RSC stream line: hex_id followed by a value token.
+_RSC_RAW_STREAM_RE = re.compile(r'^[0-9a-f]+:[{\["TI]', re.MULTILINE)
 
-    Returns (text, n_ok, n_fail).
+
+def _extract_rsc_text(html: str) -> tuple[str, int, int]:
+    """Detect RSC format and return RSC text for downstream parsing.
+
+    Two formats supported:
+      legacy:     body has self.__next_f.push([1,"..."]) chunks — extract + unescape
+      raw stream: body IS the RSC stream (hex_id:value lines) — return as-is
+
+    Returns (rsc_text, n_ok, n_fail).
+    Raises RuntimeError if neither format matches — never returns empty string silently.
     """
-    chunks = re.findall(
-        r'self\.__next_f\.push\(\[1,(\".*?\")\]\)',
-        html,
-        re.DOTALL,
+    if "__next_f" in html:
+        chunks = re.findall(
+            r'self\.__next_f\.push\(\[1,(\".*?\")\]\)',
+            html,
+            re.DOTALL,
+        )
+        parts: list[str] = []
+        n_ok = n_fail = 0
+        for i, c in enumerate(chunks):
+            try:
+                parts.append(json.loads(c))
+                n_ok += 1
+            except Exception as e:
+                logger.warning(f"[topdev] _extract_rsc_text: chunk[{i}] json.loads failed — {e!r}")
+                n_fail += 1
+        logger.info(f"[topdev] RSC format: legacy ({n_ok} chunks, {n_fail} failed)")
+        return "\n".join(parts), n_ok, n_fail
+
+    if _RSC_RAW_STREAM_RE.search(html):
+        logger.info("[topdev] RSC format: raw stream")
+        return html, 0, 0
+
+    raise RuntimeError(
+        f"[topdev] _extract_rsc_text: unrecognised RSC format "
+        f"(len={len(html)}, first 120 chars={html[:120]!r})"
     )
-    parts: list[str] = []
-    n_ok = n_fail = 0
-    for i, c in enumerate(chunks):
-        try:
-            parts.append(json.loads(c))
-            n_ok += 1
-        except Exception as e:
-            logger.warning(f"[topdev] _extract_rsc_text: chunk[{i}] json.loads failed — {e!r}")
-            n_fail += 1
-    return "\n".join(parts), n_ok, n_fail
 
 
 def _build_ref_map(rsc: str) -> dict[str, Any]:
@@ -115,53 +141,113 @@ def _resolve(value: Any, ref_map: dict[str, Any], depth: int = 0) -> Any:
 
 # ── Job extraction ────────────────────────────────────────────────
 
-# RSC ref defs look like: <hex_id>:{"id":12345,"title":"..."}
-# We match the opening of a job object after the ref prefix
+# Legacy format: individual RSC ref entries like hex_id:{"id":N,"title":"..."}
 _JOB_START = re.compile(r'(?:^[0-9a-f]+:|(?<=\n)[0-9a-f]+:)\{"id":(\d+),"title":"', re.MULTILINE)
+
+# Raw stream format: jobs embedded as a React prop {"jobs":[...]}
+_JOBS_ARRAY_RE = re.compile(r'"jobs":\[')
+_JSON_DECODER = json.JSONDecoder()
 
 
 def _extract_jobs_raw(rsc: str) -> tuple[list[dict], int, int]:
-    """Extract job objects from RSC ref definitions (format: hexid:{...}).
+    """Extract job objects from RSC text. Handles both RSC formats.
+
+    legacy:     individual hex_id:{"id":N,"title":"..."} ref entries
+    raw stream: jobs embedded as {"jobs":[...]} prop in React element tree
 
     Returns (jobs, n_ok, n_fail).
+    Raises RuntimeError when raw stream format is detected but no valid jobs array found.
     """
     seen_ids: set[str] = set()
     jobs: list[dict] = []
     n_ok = n_fail = 0
 
-    for m in _JOB_START.finditer(rsc):
-        job_id = m.group(1)
+    # ── Legacy branch ─────────────────────────────────────────────
+    legacy_matches = list(_JOB_START.finditer(rsc))
+    if legacy_matches:
+        for m in legacy_matches:
+            job_id = m.group(1)
+            if job_id in seen_ids:
+                continue
+            seen_ids.add(job_id)
+
+            brace_start = rsc.index("{", m.start())
+            depth = 0
+            end = brace_start
+            for i, ch in enumerate(rsc[brace_start:], brace_start):
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+
+            try:
+                obj = json.loads(rsc[brace_start:end])
+                if "title" in obj and "slug" in obj:
+                    jobs.append(obj)
+                    n_ok += 1
+                else:
+                    logger.warning(
+                        f"[topdev] _extract_jobs_raw: job_id={job_id} parsed OK but missing "
+                        f"'title'/'slug' — keys present: {list(obj.keys())[:8]}"
+                    )
+                    n_fail += 1
+            except Exception as e:
+                logger.warning(
+                    f"[topdev] _extract_jobs_raw: job_id={job_id} brace-extract failed — {e!r}"
+                )
+                n_fail += 1
+        return jobs, n_ok, n_fail
+
+
+    # ── Raw stream branch ─────────────────────────────────────────
+    # Jobs are a prop of a React element: ["$","$Lxx",null,{"jobs":[...]}]
+    # Log every occurrence for diagnosability — byte order is the only reliable
+    # discriminator between the main list and sidebar/featured lists.
+    occurrences = list(_JOBS_ARRAY_RE.finditer(rsc))
+    log_parts: list[str] = []
+    chosen: list[dict] | None = None
+
+    for idx, m in enumerate(occurrences):
+        try:
+            arr, _ = _JSON_DECODER.raw_decode(rsc, m.end() - 1)  # m.end()-1 points to '['
+        except Exception as e:
+            log_parts.append(f"[{idx}] pos={m.start()} parse_error={e!r}")
+            continue
+
+        has_title = bool(arr) and isinstance(arr[0].get("title"), str)
+        chosen_tag = " ← CHOSEN" if chosen is None and has_title else ""
+        log_parts.append(
+            f"[{idx}] pos={m.start()} items={len(arr)} has_title={has_title}{chosen_tag}"
+        )
+        if chosen is None and has_title:
+            chosen = arr
+
+    logger.info(
+        f"[topdev] jobs arrays found: {len(occurrences)} → "
+        + (", ".join(log_parts) if log_parts else "(none)")
+    )
+
+    if chosen is None:
+        raise RuntimeError(
+            f"[topdev] _extract_jobs_raw (raw stream): no valid 'jobs' array — "
+            f"{len(occurrences)} occurrence(s), none with arr[0]['title'] as string"
+        )
+
+    for job in chosen:
+        job_id = str(job.get("id", ""))
         if job_id in seen_ids:
             continue
         seen_ids.add(job_id)
-
-        # Find the opening brace and walk to the matching closing brace
-        brace_start = rsc.index("{", m.start())
-        depth = 0
-        end = brace_start
-        for i, ch in enumerate(rsc[brace_start:], brace_start):
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    end = i + 1
-                    break
-
-        try:
-            obj = json.loads(rsc[brace_start:end])
-            if "title" in obj and "slug" in obj:
-                jobs.append(obj)
-                n_ok += 1
-            else:
-                logger.warning(
-                    f"[topdev] _extract_jobs_raw: job_id={job_id} parsed OK but missing "
-                    f"'title'/'slug' — keys present: {list(obj.keys())[:8]}"
-                )
-                n_fail += 1
-        except Exception as e:
+        if "title" in job and "slug" in job:
+            jobs.append(job)
+            n_ok += 1
+        else:
             logger.warning(
-                f"[topdev] _extract_jobs_raw: job_id={job_id} brace-extract failed — {e!r}"
+                f"[topdev] _extract_jobs_raw (raw stream): job_id={job_id} missing "
+                f"'title'/'slug' — keys: {list(job.keys())[:8]}"
             )
             n_fail += 1
 
@@ -228,8 +314,10 @@ class TopDevScraper:
                 f"Nghi ngo bi chan o trang {page}: content-type={ct!r} (expected text/x-component)"
             )
 
-        # /jobs/search returns a raw RSC stream — use response body directly.
-        rsc = resp.text
+        try:
+            rsc, _, _ = _extract_rsc_text(resp.text)
+        except RuntimeError as e:
+            raise _BotBlocked(str(e))
         if not rsc.strip():
             logger.warning(f"[topdev] Empty RSC response on page {page}")
             return []
@@ -272,10 +360,11 @@ class TopDevScraper:
             owned_id = job.get("owned_id")
             company_name = company_map.get(owned_id, "") if owned_id else ""
 
-        # Location: resolve addresses ref → list of {city, district, ...}
+        # Location: resolve addresses ref → extract city string
         addresses_raw = _resolve(job.get("addresses"), ref_map)
         location = ""
         if isinstance(addresses_raw, list) and addresses_raw:
+            # Legacy format: list of address dicts with city/name/address keys
             cities = []
             for addr in addresses_raw:
                 if isinstance(addr, dict):
@@ -285,6 +374,19 @@ class TopDevScraper:
                 elif isinstance(addr, str) and not addr.startswith("$"):
                     cities.append(addr)
             location = ", ".join(dict.fromkeys(cities))  # unique, order-preserving
+        elif isinstance(addresses_raw, dict):
+            # Raw stream format: {"address_region_list": "Hà Nội, ...", ...}
+            location = addresses_raw.get("address_region_list", "")
+            if not location:
+                logger.warning(
+                    f"[topdev] _normalise: job_id={job_id} addresses dict has no "
+                    f"'address_region_list' — keys: {list(addresses_raw.keys())[:8]}"
+                )
+        elif addresses_raw is not None:
+            logger.warning(
+                f"[topdev] _normalise: job_id={job_id} addresses unrecognised shape "
+                f"{type(addresses_raw).__name__!r} — location will be empty"
+            )
 
         # Salary: hidden when is_salary_visible=false → use "Thỏa thuận"
         is_salary_visible = job.get("is_salary_visible", False)
