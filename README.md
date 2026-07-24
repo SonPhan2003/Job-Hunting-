@@ -2,7 +2,10 @@
 
 A Data Engineering portfolio project — and a real job search tool — that scrapes Vietnamese IT job sites daily, transforms raw data with dbt, and delivers matching jobs to Telegram. Runs fully automated on Airflow.
 
-**Current data:** 539 jobs · 123 companies · 196 IT roles · sources: TopDev, ITviec, VietnamWorks · scraped 2026-07-03 → present
+**Current data:** 640+ jobs · 150+ companies · 250+ IT roles · sources: TopDev, ITviec, VietnamWorks
+
+Scrapes the first 30 pages per run (~450 most recent listings), 3x daily.
+Data covers 10 collection days between 2026-07-03 and present — not a continuous daily series.
 
 ## Architecture
 
@@ -22,7 +25,7 @@ flowchart LR
 
     subgraph pg["PostgreSQL"]
         direction TB
-        B[(bronze_jobs<br/>raw JSONB)]
+        B[(bronze_jobs<br/>landing zone, JSONB)]
         S[(silver_jobs<br/>parsed · is_it_job · level)]
         G[(4 gold tables)]
         APP[(job_applications<br/>notification_log)]
@@ -106,7 +109,7 @@ streamlit run dashboard/app.py
 
 ### Streamlit Dashboard
 ![Charts](docs/images/streamlit-dashboard-charts.png)
-*Sidebar filters + 4 Gold-backed charts. Top skills reflect real market composition — banking domain skills rank high because a single bank posts 42 of the 196 IT roles.*
+*Sidebar filters + 4 Gold-backed charts. Top skills reflect real market composition — banking domain skills rank high because a single bank posts 51 of the 257 IT roles.*
 
 ![Detail table](docs/images/streamlit-dashboard-table.png)
 *Detail table with per-row application status tracking.*
@@ -120,8 +123,8 @@ streamlit run dashboard/app.py
 ```
 Job-Hunting/
 ├── scraper/
-│   ├── base.py                   # BaseScraper: retry, delay, UTF-8 decode
-│   ├── topdev.py                 # Next.js RSC parser + checkpoint resume
+│   ├── base.py                   # BaseScraper — legacy abstract class, currently unused
+│   ├── topdev.py                 # Next.js RSC parser (2 formats)
 │   └── itviec.py                 # ITviec/VietnamWorks API consumer
 ├── storage/
 │   ├── models.py                 # SQLAlchemy ORM (bronze_jobs, job_applications)
@@ -147,6 +150,7 @@ Job-Hunting/
 │   └── app.py                    # Streamlit dashboard + job application tracker
 ├── tests/
 │   ├── test_topdev_parser.py     # 27 pytest tests: RSC parser + $ref resolution
+│   ├── test_topdev_rsc.py        # 12 pytest tests: RSC format detection
 │   └── test_scraper_encoding.py  # 3 pytest tests: UTF-8 fix + mutation test
 ├── tools/
 │   └── itviec_id_stability.py
@@ -177,7 +181,7 @@ Job-Hunting/
 ## Key Technical Highlights
 
 ### TopDev RSC Parsing
-TopDev is built on Next.js — pages embed job data as RSC (React Server Component) payloads. The scraper parses these directly with regex + JSON, no headless browser required. The `/jobs/search` endpoint returns `Content-Type: text/x-component` with no charset declaration; RFC 2616 causes `requests` to default to ISO-8859-1, corrupting Vietnamese diacritics. `BaseScraper._get()` sets `resp.encoding = "utf-8"` before returning, covering all scrapers. This fix is verified by a mutation test: commenting the line causes `test_base_get_forces_utf8` to fail.
+TopDev is built on Next.js — pages embed job data as RSC (React Server Component) payloads. The scraper parses these directly with regex + JSON, no headless browser required. The `/jobs/search` endpoint returns `Content-Type: text/x-component` with no charset declaration; RFC 2616 causes `requests` to default to ISO-8859-1, corrupting Vietnamese diacritics. `topdev._fetch()` sets `resp.encoding = "utf-8"` before `resp.text` is read. Verified by mutation test: commenting the line causes `test_topdev_fetch_forces_utf8` and `test_no_mojibake_in_vietnamese_titles` to fail.
 
 ### is_it_job Classification
 A dbt macro classifies jobs as IT or non-IT via a two-tier keyword system applied to the title:
@@ -194,7 +198,7 @@ Preserves edge cases: `Technical Leader (Japanese N4+)` — Tier 1 `technical` w
 ### Data Quality
 20 dbt data tests across all layers: `not_null`, `unique`, `accepted_values` on key columns, `dbt_utils.unique_combination_of_columns` on `gold_company_hiring (company, source)`.
 
-30 pytest unit tests: 27 covering the TopDev RSC parser (happy path, error handling, circular `$ref` guard), 3 covering encoding correctness with a mutation test.
+42 pytest unit tests: 27 covering the TopDev RSC parser, 12 covering RSC format detection (both legacy `__next_f` and raw stream), 3 covering encoding correctness. Mutation-verified.
 
 ## Design Decisions
 
@@ -204,7 +208,7 @@ Preserves edge cases: `Technical Leader (Japanese N4+)` — Tier 1 `technical` w
 
 - **Fail fast: scrapers exit non-zero on 0 rows or unreachable API.** `scrape_itviec` re-raises the connection exception instead of returning `[]`. Both scrapers call `sys.exit(1)` when 0 jobs are ingested. Airflow retries; silent green is not an option.
 
-- **Encoding fixed at source, not patched downstream.** A previous `fix_enc()` dbt macro tried to heal mojibake in Silver — it guarded on `LIKE '%Ã%'` which is wrong (Ã is valid Vietnamese: NHÃN, MÃ, XÃ) and missed lowercase cases. The fix belongs in `BaseScraper._get()`, where `resp.encoding` is set before `resp.text` is ever read.
+- **Encoding fixed at source, not patched downstream.** A previous `fix_enc()` dbt macro tried to heal mojibake in Silver — it guarded on `LIKE '%Ã%'` which is wrong (Ã is valid Vietnamese: NHÃN, MÃ, XÃ) and missed lowercase cases. The fix belongs in the scraper's fetch function — `topdev._fetch()` sets `resp.encoding` before `resp.text` is ever read.
 
 ## Data Sources
 
